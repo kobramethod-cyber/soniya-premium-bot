@@ -9,7 +9,14 @@ import logging
 import os
 import time
 import asyncio
+import re
 import sys
+import imaplib
+import email
+from email.header import decode_header
+from email.utils import parsedate_to_datetime
+from decimal import Decimal, ROUND_HALF_UP
+from types import SimpleNamespace
 import platform
 from datetime import datetime, timedelta
 from flask import Flask
@@ -119,6 +126,7 @@ DEFAULT_SETTINGS = {
 
 WAITING_FOR_SCREENSHOT = 1
 WAITING_FOR_BROADCAST = 2
+WAITING_FOR_BROADCAST_DELETE_CUSTOM = 3
 
 # Admin Conversation States
 (
@@ -153,11 +161,13 @@ purchases_col = db["purchases"]
 settings_col = db["settings"]
 admins_col = db["admins"]
 products_col = db["products"]
+broadcast_messages_col = db["broadcast_messages"]
 
 # Mega Collections
 mega_plans_col = db["mega_plans"]
 mega_subs_col = db["mega_subs"]
 mega_purchases_col = db["mega_purchases"]
+payment_amount_reservations_col = db["payment_amount_reservations"]
 
 # Flask app for keep-alive
 app_flask = Flask(__name__)
@@ -242,6 +252,189 @@ def new_order_id():
     return "order" + secrets.token_hex(7)
 
 
+async def gmail_uid_snapshot():
+    """Return the newest Gmail INBOX UID so older notifications are ignored."""
+    address = os.getenv("GMAIL_EMAIL")
+    password = os.getenv("GMAIL_APP_PASSWORD")
+    if not address or not password:
+        raise RuntimeError("GMAIL_EMAIL or GMAIL_APP_PASSWORD is missing")
+
+    def _read():
+        mailbox = imaplib.IMAP4_SSL("imap.gmail.com", 993)
+        try:
+            mailbox.login(address, password)
+            mailbox.select("INBOX")
+            status, data = mailbox.uid("search", None, "ALL")
+            if status != "OK":
+                raise RuntimeError("Could not read Gmail inbox")
+            values = data[0].split() if data and data[0] else []
+            return int(values[-1]) if values else 0
+        finally:
+            try:
+                mailbox.logout()
+            except Exception:
+                pass
+    return await asyncio.to_thread(_read)
+
+
+async def allocate_payment_amount(base_price):
+    """Reserve a unique .01-.99 amount increment for one hour."""
+    base = Decimal(str(base_price)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    now = datetime.utcnow()
+    async with PAYMENT_AMOUNT_LOCK:
+        for _ in range(99):
+            paise = secrets.randbelow(99) + 1
+            amount = (base + (Decimal(paise) / Decimal(100))).quantize(Decimal("0.01"))
+            amount_text = f"{amount:.2f}"
+            active = await payment_amount_reservations_col.find_one({
+                "amount_text": amount_text, "expires_at": {"$gt": now}
+            })
+            if active:
+                continue
+            reservation_id = new_order_id()
+            try:
+                await payment_amount_reservations_col.insert_one({
+                    "reservation_id": reservation_id,
+                    "amount_text": amount_text,
+                    "expires_at": now + timedelta(hours=1),
+                    "created_at": now,
+                })
+                return float(amount), amount_text, reservation_id
+            except Exception:
+                continue
+    raise RuntimeError("Could not reserve a unique payment amount")
+
+
+PAYMENT_AMOUNT_LOCK = asyncio.Lock()
+
+
+def _decode_mime_text(value):
+    if not value:
+        return ""
+    pieces = []
+    for part, encoding in decode_header(value):
+        if isinstance(part, bytes):
+            pieces.append(part.decode(encoding or "utf-8", errors="replace"))
+        else:
+            pieces.append(part)
+    return "".join(pieces)
+
+
+def _email_body(message):
+    chunks = []
+    parts = message.walk() if message.is_multipart() else [message]
+    for part in parts:
+        if part.get_content_maintype() == "multipart":
+            continue
+        if part.get_content_type() not in ("text/plain", "text/html"):
+            continue
+        payload = part.get_payload(decode=True)
+        if payload is None:
+            continue
+        charset = part.get_content_charset() or "utf-8"
+        chunks.append(payload.decode(charset, errors="replace"))
+    return "\n".join(chunks)
+
+
+def _latest_famapp_email_after_uid_sync(min_uid):
+    address = os.getenv("GMAIL_EMAIL")
+    password = os.getenv("GMAIL_APP_PASSWORD")
+    if not address or not password:
+        raise RuntimeError("GMAIL_EMAIL or GMAIL_APP_PASSWORD is missing")
+    mailbox = imaplib.IMAP4_SSL("imap.gmail.com", 993)
+    try:
+        mailbox.login(address, password)
+        mailbox.select("INBOX")
+        status, data = mailbox.uid("search", None, f"UID {int(min_uid) + 1}:*")
+        if status != "OK" or not data or not data[0]:
+            return None
+        uids = data[0].split()
+        # Newest message first. Only exact FamApp sender is trusted.
+        for uid in reversed(uids):
+            status, fetched = mailbox.uid("fetch", uid, "(RFC822)")
+            if status != "OK" or not fetched or not isinstance(fetched[0], tuple):
+                continue
+            msg = email.message_from_bytes(fetched[0][1])
+            sender = email.utils.parseaddr(msg.get("From", ""))[1].lower()
+            if sender != "no-reply@famapp.in":
+                continue
+            body = _email_body(msg)
+            # FamApp emails use a rupee amount in the successful-received section.
+            match = re.search(r"(?:You have successfully received|successfully received)[\s\S]{0,180}?₹\s*([0-9,]+(?:\.[0-9]{1,2})?)", body, re.I)
+            if not match:
+                match = re.search(r"₹\s*([0-9,]+(?:\.[0-9]{1,2})?)", body)
+            if not match:
+                return {"amount_text": None, "uid": int(uid), "parse_error": True}
+            amount = Decimal(match.group(1).replace(",", "")).quantize(Decimal("0.01"))
+            return {"amount_text": f"{amount:.2f}", "uid": int(uid), "parse_error": False}
+        return None
+    finally:
+        try:
+            mailbox.logout()
+        except Exception:
+            pass
+
+
+async def check_famapp_payment(order_doc, is_mega, context):
+    """Check only new FamApp messages for up to 60 seconds; no match leaves Pending."""
+    baseline = int(order_doc.get("gmail_uid_baseline", 0))
+    expected = str(order_doc.get("amount_text", ""))
+    for attempt in range(12):
+        try:
+            found = await asyncio.to_thread(_latest_famapp_email_after_uid_sync, baseline)
+        except Exception:
+            logger.exception("FamApp Gmail check failed")
+            return "pending"
+        if found:
+            if found.get("parse_error") or not found.get("amount_text"):
+                return "pending"
+            if found["amount_text"] == expected:
+                # Route through the existing approval business logic, preserving delivery.
+                fake_query = SimpleNamespace(
+                    answer=lambda *a, **k: asyncio.sleep(0),
+                    from_user=SimpleNamespace(id=INITIAL_ADMIN_IDS[0], first_name="FamApp Auto Verify"),
+                    data=("megaapprove_" if is_mega else "approve_") + str(order_doc["user_id"]),
+                    message=SimpleNamespace(
+                        caption="FamApp payment auto-verified",
+                        edit_caption=lambda **k: asyncio.sleep(0),
+                        edit_reply_markup=lambda **k: asyncio.sleep(0),
+                    ),
+                )
+                await admin_action(SimpleNamespace(callback_query=fake_query), context)
+                return "approved"
+            return "rejected"
+        if attempt < 11:
+            await asyncio.sleep(5)
+    return "pending"
+
+
+async def expire_payment_qrs(context: ContextTypes.DEFAULT_TYPE):
+    """Expire unsent QR orders after one hour; their amount reservation then becomes reusable."""
+    now = datetime.utcnow()
+    for collection in (purchases_col, mega_purchases_col):
+        cursor = collection.find({"expires_at": {"$lte": now}, "qr_message_expired": {"$ne": True}})
+        async for order in cursor:
+            await collection.update_one(
+                {"_id": order["_id"], "qr_message_expired": {"$ne": True}},
+                {"$set": {"qr_message_expired": True}}
+            )
+            if order.get("status") == "qr_sent":
+                await collection.update_one({"_id": order["_id"], "status": "qr_sent"}, {"$set": {"status": "expired"}})
+            try:
+                await context.bot.delete_message(chat_id=order["user_id"], message_id=order["qr_message_id"])
+            except Exception:
+                pass
+            if order.get("status") == "qr_sent":
+                support = await get_setting("support_username")
+                try:
+                    await context.bot.send_message(
+                        chat_id=order["user_id"],
+                        text=f"⌛ Your payment QR has expired. Please contact {support} if you have already paid."
+                    )
+                except Exception:
+                    pass
+
+
 def generate_upi_qr(upi_id: str, amount: int, name: str = "Desi Group", order_id: str = ""):
     params = {"pa": upi_id, "pn": name, "am": str(amount), "cu": "INR"}
     if order_id:
@@ -301,17 +494,29 @@ async def send_direct_payment(update, context, kind, item_id):
         heading = "PREMIUM PAYMENT"
         detail = f"📦 Product: {html.escape(str(name))}\n🔹 Validity: Lifetime"
     upi = await get_setting("upi_id")
-    qr = generate_upi_qr(upi, price, name=str(name), order_id=order_id)
+    amount, amount_text, reservation_id = await allocate_payment_amount(price)
+    gmail_baseline = await gmail_uid_snapshot()
+    qr = generate_upi_qr(upi, amount, name=str(name), order_id=order_id)
     caption = (f"✦ <b>{heading}</b>\n\n{detail}\n"
-               f"💰 Amount: ₹{price}\n🆔 Order ID: <code>{order_id}</code>\n\n"
+               f"💰 Amount: ₹{amount_text}\n🆔 Order ID: <code>{order_id}</code>\n\n"
                "Paytm • GPay • PhonePe • UPI\n\n"
                f"UPI ID: <b>{html.escape(str(upi))}</b>\n\n"
                "<b>AFTER PAYMENT:</b> Send payment screenshot in this chat.")
-    if kind == "product":
-        approved_count = await purchases_col.count_documents({"product_id": item_id, "status": "approved"})
-        caption += f"\n\n👥 Purchased by: <b>{approved_count}</b>"
-    await update.message.reply_photo(photo=InputFile(qr, filename="qr.png"),
+    qr_message = await update.message.reply_photo(photo=InputFile(qr, filename="qr.png"),
                                      caption=caption, parse_mode=ParseMode.HTML)
+    order_doc = {
+        "user_id": user.id, "username": user.username or "", "order_id": order_id,
+        "amount": amount, "amount_text": amount_text, "reservation_id": reservation_id,
+        "gmail_uid_baseline": gmail_baseline, "status": "qr_sent",
+        "created_at": datetime.utcnow(), "expires_at": datetime.utcnow() + timedelta(hours=1),
+        "qr_message_id": qr_message.message_id,
+    }
+    if kind == "mega":
+        order_doc.update({"plan_id": item_id, "plan_name": name})
+        await mega_purchases_col.insert_one(order_doc)
+    else:
+        order_doc.update({"product_id": item_id, "product_name": name})
+        await purchases_col.insert_one(order_doc)
     return WAITING_FOR_SCREENSHOT
 
 
@@ -642,12 +847,16 @@ async def button_router(update: Update, context: ContextTypes.DEFAULT_TYPE) -> i
             return ConversationHandler.END
 
         order_id = new_order_id()
+        amount, amount_text, reservation_id = await allocate_payment_amount(p_price)
+        gmail_baseline = await gmail_uid_snapshot()
         context.user_data["mega_order_id"] = order_id
-        qr_bio = generate_upi_qr(current_upi, p_price, name=f"Mega {p_name}", order_id=order_id)
+        context.user_data["mega_amount"] = amount
+        context.user_data["mega_amount_text"] = amount_text
+        qr_bio = generate_upi_qr(current_upi, amount, name=f"Mega {p_name}", order_id=order_id)
         payment_text = (
             "✦ <b>MEGA PAYMENT</b>\n\n"
             f"📦 Plan: {p_name}\n"
-            f"🔹 Amount: ₹{p_price}\n"
+            f"🔹 Amount: ₹{amount_text}\n"
             f"🆔 Order ID: <code>{order_id}</code>\n"
             f"🔹 Validity: {p_name}\n\n"
             "───────────────────\n\n"
@@ -666,12 +875,20 @@ async def button_router(update: Update, context: ContextTypes.DEFAULT_TYPE) -> i
         keyboard = [[InlineKeyboardButton("🔙 Back", callback_data="mega_access_menu")]]
 
         await query.message.delete()
-        await query.message.reply_photo(
+        qr_message = await query.message.reply_photo(
             photo=InputFile(qr_bio, filename="qr.png"),
             caption=payment_text,
             reply_markup=InlineKeyboardMarkup(keyboard),
             parse_mode=ParseMode.HTML,
         )
+        await mega_purchases_col.insert_one({
+            "user_id": user.id, "username": user.username or "", "plan_id": plan_id,
+            "order_id": order_id, "plan_name": p_name, "amount": amount,
+            "amount_text": amount_text, "reservation_id": reservation_id,
+            "gmail_uid_baseline": gmail_baseline, "status": "qr_sent",
+            "created_at": datetime.utcnow(), "expires_at": datetime.utcnow() + timedelta(hours=1),
+            "qr_message_id": qr_message.message_id,
+        })
         return WAITING_FOR_SCREENSHOT
 
     elif query.data == "mega_admin_menu":
@@ -857,14 +1074,23 @@ async def button_router(update: Update, context: ContextTypes.DEFAULT_TYPE) -> i
             return ConversationHandler.END
 
         order_id = new_order_id()
+        amount, amount_text, reservation_id = await allocate_payment_amount(current_price)
+        gmail_baseline = await gmail_uid_snapshot()
         context.user_data["order_id"] = order_id
+        context.user_data["selected_product_id"] = prod_id
+        context.user_data["selected_product_name"] = prod_name
+        context.user_data["selected_product_price"] = current_price
+        context.user_data["payment_amount"] = amount
+        context.user_data["payment_amount_text"] = amount_text
         context.user_data.pop("mega_selected_plan_id", None)
-        qr_bio = generate_upi_qr(current_upi, current_price, name=prod_name, order_id=order_id)
+        qr_bio = generate_upi_qr(current_upi, amount, name=prod_name, order_id=order_id)
+        approved_purchase_count = await purchases_col.count_documents({"status": "approved"})
         payment_text = (
             "✦ <b>PREMIUM PAYMENT</b>\n\n"
             f"📦 Product: {prod_name}\n"
-            f"🔹 Amount: ₹{current_price}\n"
+            f"🔹 Amount: ₹{amount_text}\n"
             f"🆔 Order ID: <code>{order_id}</code>\n"
+            f"👥 Total Purchased: {approved_purchase_count}\n"
             "🔹 Validity: Lifetime\n\n"
             "───────────────────\n\n"
             "🔹 <b>PAYMENT METHODS</b>\n\n"
@@ -874,8 +1100,6 @@ async def button_router(update: Update, context: ContextTypes.DEFAULT_TYPE) -> i
             "<b>AFTER PAYMENT:</b>\n"
             "Send payment screenshot in this chat."
         )
-        approved_count = await purchases_col.count_documents({"product_id": prod_id, "status": "approved"})
-        payment_text += f"\n\n👥 Purchased by: <b>{approved_count}</b>"
 
         context.user_data["selected_product_id"] = prod_id
         context.user_data["selected_product_name"] = prod_name
@@ -884,12 +1108,20 @@ async def button_router(update: Update, context: ContextTypes.DEFAULT_TYPE) -> i
         keyboard = [[InlineKeyboardButton("🔙 Back", callback_data="main_menu")]]
 
         await query.message.delete()
-        await query.message.reply_photo(
+        qr_message = await query.message.reply_photo(
             photo=InputFile(qr_bio, filename="qr.png"),
             caption=payment_text,
             reply_markup=InlineKeyboardMarkup(keyboard),
             parse_mode=ParseMode.HTML,
         )
+        await purchases_col.insert_one({
+            "user_id": user.id, "username": user.username or "", "product_id": prod_id,
+            "order_id": order_id, "product_name": prod_name, "amount": amount,
+            "amount_text": amount_text, "reservation_id": reservation_id,
+            "gmail_uid_baseline": gmail_baseline, "status": "qr_sent",
+            "created_at": datetime.utcnow(), "expires_at": datetime.utcnow() + timedelta(hours=1),
+            "qr_message_id": qr_message.message_id, "qr_caption": payment_text,
+        })
         return WAITING_FOR_SCREENSHOT
 
     elif query.data == "how":
@@ -1392,17 +1624,15 @@ async def receive_screenshot(update: Update, context: ContextTypes.DEFAULT_TYPE)
         p_name = plan.get("name", "Mega Plan")
         p_price = plan.get("price", 100)
 
-        purchase_doc = {
-            "user_id": user.id,
-            "username": user.username or "",
-            "plan_id": mega_plan_id,
-            "order_id": context.user_data.get("mega_order_id") or new_order_id(),
-            "plan_name": p_name,
-            "amount": p_price,
-            "status": "pending",
-            "date": update.message.date,
-        }
-        await mega_purchases_col.insert_one(purchase_doc)
+        order_id = context.user_data.get("mega_order_id") or new_order_id()
+        purchase_doc = await mega_purchases_col.find_one_and_update(
+            {"order_id": order_id, "user_id": user.id, "status": "qr_sent", "expires_at": {"$gt": datetime.utcnow()}},
+            {"$set": {"status": "pending", "date": update.message.date, "screenshot_file_id": photo_id}},
+            return_document=True,
+        )
+        if not purchase_doc:
+            await update.message.reply_text("⌛ This QR order is expired or unavailable. Please generate a new QR.")
+            return ConversationHandler.END
 
         pending_msg = (
             "✅ Payment Verification Under Review\n\n"
@@ -1429,7 +1659,7 @@ async def receive_screenshot(update: Update, context: ContextTypes.DEFAULT_TYPE)
             f"🔗 Username : {customer_mention}\n"
             f"🆔 Order ID: <code>{purchase_doc['order_id']}</code>\n"
             f"📦 Plan: {p_name}\n"
-            f"💰 Amount: ₹{p_price}\n\n"
+            f"💰 Amount: ₹{purchase_doc.get('amount_text', p_price)}\n\n"
             f"Please check the screenshot below:"
         )
 
@@ -1440,18 +1670,59 @@ async def receive_screenshot(update: Update, context: ContextTypes.DEFAULT_TYPE)
             if adm["user_id"] not in all_admins:
                 all_admins.append(adm["user_id"])
 
+        admin_screenshot_messages = []
         for admin_id in all_admins:
             try:
-                await context.bot.send_photo(
+                sent_message = await context.bot.send_photo(
                     chat_id=admin_id,
                     photo=photo_id,
                     caption=forward_caption,
                     reply_markup=InlineKeyboardMarkup(admin_keyboard),
                     parse_mode=ParseMode.HTML,
                 )
+                admin_screenshot_messages.append(sent_message)
             except Exception as e:
                 logger.error(f"Failed to forward mega screenshot to admin {admin_id}: {e}")
 
+        verify_result = await check_famapp_payment(purchase_doc, True, context)
+        if verify_result == "approved":
+            for sent_message in admin_screenshot_messages:
+                try:
+                    await sent_message.edit_caption(
+                        caption=forward_caption + "\n\n🟢 <b>APPROVED BY BOT</b>",
+                        reply_markup=None,
+                        parse_mode=ParseMode.HTML,
+                    )
+                except Exception as e:
+                    logger.warning(f"Could not update auto-approved mega screenshot: {e}")
+        if verify_result == "rejected":
+            await mega_purchases_col.update_one({"_id": purchase_doc["_id"], "status": "pending"}, {"$set": {"status": "rejected", "auto_rejected": True}})
+            for sent_message in admin_screenshot_messages:
+                try:
+                    await sent_message.edit_caption(
+                        caption=forward_caption + "\n\n🔴 <b>REJECTED BY BOT</b>\n❌ Payment amount did not match.",
+                        reply_markup=None,
+                        parse_mode=ParseMode.HTML,
+                    )
+                except Exception as e:
+                    logger.warning(f"Could not update auto-rejected mega screenshot: {e}")
+            try:
+                reject_msg = (
+                    "⚠️ PAYMENT VERIFICATION FAILED\n\n"
+                    f"Dear {customer_mention},\n\n"
+                    f"Unfortunately, your payment could not be verified. Please contact our Admin {support_username} to resolve this issue and receive further assistance.\n\n"
+                    "📌 Status: Verification Failed\n"
+                    f"👤 Contact Admin: {support_username}\n\n"
+                    "Thank you for your patience and cooperation. 🙏"
+                )
+                await context.bot.send_message(
+                    chat_id=user.id, text=reject_msg, parse_mode=ParseMode.HTML
+                )
+            except Exception:
+                pass
+        elif verify_result == "pending":
+            await context.bot.send_message(chat_id=user.id, text="⏳ FamApp email abhi nahi mila. Aapka order Pending hai; admin manually verify kar sakta hai.")
+        context.user_data.pop("mega_selected_plan_id", None)
         return ConversationHandler.END
 
     existing_pending = await purchases_col.find_one({"user_id": user.id, "status": "pending"})
@@ -1467,17 +1738,15 @@ async def receive_screenshot(update: Update, context: ContextTypes.DEFAULT_TYPE)
     prod_name = product.get("name", "PREMIUM ACCESS") if product else "PREMIUM ACCESS"
     current_price = product.get("price", await get_setting("price")) if product else await get_setting("price")
 
-    purchase_doc = {
-        "user_id": user.id,
-        "username": user.username or "",
-        "product_id": prod_id,
-        "order_id": context.user_data.get("order_id") or new_order_id(),
-        "product_name": prod_name,
-        "amount": current_price,
-        "status": "pending",
-        "date": update.message.date,
-    }
-    await purchases_col.insert_one(purchase_doc)
+    order_id = context.user_data.get("order_id") or new_order_id()
+    purchase_doc = await purchases_col.find_one_and_update(
+        {"order_id": order_id, "user_id": user.id, "status": "qr_sent"},
+        {"$set": {"status": "pending", "date": update.message.date, "screenshot_file_id": photo_id}},
+        return_document=True,
+    )
+    if not purchase_doc:
+        await update.message.reply_text("⌛ This QR order is expired or unavailable. Please generate a new QR.")
+        return ConversationHandler.END
 
     pending_msg = (
         "✅ Payment Verification Under Review\n\n"
@@ -1504,7 +1773,7 @@ async def receive_screenshot(update: Update, context: ContextTypes.DEFAULT_TYPE)
         f"🔗 Username : {customer_mention}\n"
         f"🆔 Order ID: <code>{purchase_doc['order_id']}</code>\n"
         f"📦 Product: {prod_name}\n"
-        f"💰 Amount: ₹{current_price}\n\n"
+        f"💰 Amount: ₹{purchase_doc.get('amount_text', current_price)}\n\n"
         f"Please check the screenshot below:"
     )
 
@@ -1513,19 +1782,83 @@ async def receive_screenshot(update: Update, context: ContextTypes.DEFAULT_TYPE)
         if adm["user_id"] not in all_admins:
             all_admins.append(adm["user_id"])
 
+    admin_screenshot_messages = []
     for admin_id in all_admins:
         try:
-            await context.bot.send_photo(
+            sent_message = await context.bot.send_photo(
                 chat_id=admin_id,
                 photo=photo_id,
                 caption=forward_caption,
                 reply_markup=InlineKeyboardMarkup(admin_keyboard),
                 parse_mode=ParseMode.HTML,
             )
+            admin_screenshot_messages.append(sent_message)
         except Exception as e:
             logger.error(f"Failed to forward screenshot to admin {admin_id}: {e}")
 
+    verify_result = await check_famapp_payment(purchase_doc, False, context)
+    if verify_result == "approved":
+        for sent_message in admin_screenshot_messages:
+            try:
+                await sent_message.edit_caption(
+                    caption=forward_caption + "\n\n🟢 <b>APPROVED BY BOT</b>",
+                    reply_markup=None,
+                    parse_mode=ParseMode.HTML,
+                )
+            except Exception as e:
+                logger.warning(f"Could not update auto-approved screenshot: {e}")
+    if verify_result == "rejected":
+        await purchases_col.update_one({"_id": purchase_doc["_id"], "status": "pending"}, {"$set": {"status": "rejected", "auto_rejected": True}})
+        for sent_message in admin_screenshot_messages:
+            try:
+                await sent_message.edit_caption(
+                    caption=forward_caption + "\n\n🔴 <b>REJECTED BY BOT</b>\n❌ Payment amount did not match.",
+                    reply_markup=None,
+                    parse_mode=ParseMode.HTML,
+                )
+            except Exception as e:
+                logger.warning(f"Could not update auto-rejected screenshot: {e}")
+        try:
+            reject_msg = (
+                "⚠️ PAYMENT VERIFICATION FAILED\n\n"
+                f"Dear {customer_mention},\n\n"
+                f"Unfortunately, your payment could not be verified. Please contact our Admin {support_username} to resolve this issue and receive further assistance.\n\n"
+                "📌 Status: Verification Failed\n"
+                f"👤 Contact Admin: {support_username}\n\n"
+                "Thank you for your patience and cooperation. 🙏"
+            )
+            await context.bot.send_message(
+                chat_id=user.id, text=reject_msg, parse_mode=ParseMode.HTML
+            )
+        except Exception:
+            pass
+    elif verify_result == "pending":
+        await context.bot.send_message(chat_id=user.id, text="⏳ FamApp email abhi nahi mila. Aapka order Pending hai; admin manually verify kar sakta hai.")
+    context.user_data.pop("selected_product_id", None)
     return ConversationHandler.END
+
+
+async def refresh_approved_purchase_count(bot, purchase_doc):
+    """Refresh the approved-only total on the customer's original product QR caption."""
+    try:
+        total = await purchases_col.count_documents({"status": "approved"})
+        caption = purchase_doc.get("qr_caption")
+        message_id = purchase_doc.get("qr_message_id")
+        user_id = purchase_doc.get("user_id")
+        if not caption or not message_id or not user_id:
+            return
+        if re.search(r"👥 Total Purchased: \d+", caption):
+            caption = re.sub(r"👥 Total Purchased: \d+", f"👥 Total Purchased: {total}", caption, count=1)
+        else:
+            caption = caption.replace("🔹 Validity:", f"👥 Total Purchased: {total}\n🔹 Validity:", 1)
+        await bot.edit_message_caption(
+            chat_id=user_id, message_id=message_id, caption=caption, parse_mode=ParseMode.HTML
+        )
+        await purchases_col.update_one({"_id": purchase_doc["_id"]}, {"$set": {"qr_caption": caption}})
+    except BadRequest as exc:
+        logger.info("Could not refresh purchase-count caption (message may be expired/deleted): %s", exc)
+    except Exception:
+        logger.exception("Could not refresh approved purchase count caption")
 
 
 async def admin_action(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1679,6 +2012,7 @@ async def admin_action(update: Update, context: ContextTypes.DEFAULT_TYPE):
             {"user_id": target_user_id, "status": "pending"},
             {"$set": {"status": "approved"}},
         )
+        await refresh_approved_purchase_count(context.bot, purchase)
 
         success_msg = (
             "✅ Payment Received Successfully!\n\n"
@@ -1890,7 +2224,9 @@ async def check_invite_link_validity(context: ContextTypes.DEFAULT_TYPE):
 async def broadcast_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await is_admin(update.message.from_user.id):
         return ConversationHandler.END
-    await update.message.reply_text("📢 Send text, photo + caption, or video + caption. You will see a preview before sending.")
+    await update.message.reply_text(
+        "📢 Send text, photo + caption, or video + caption. You will see a preview and choose auto-delete time before sending."
+    )
     return WAITING_FOR_BROADCAST
 
 
@@ -1906,6 +2242,129 @@ def broadcast_controls(status):
     return None
 
 
+def broadcast_delete_keyboard():
+    rows = [
+        [InlineKeyboardButton("5 Minutes", callback_data="bc_delete_300"),
+         InlineKeyboardButton("10 Minutes", callback_data="bc_delete_600")],
+        [InlineKeyboardButton("30 Minutes", callback_data="bc_delete_1800"),
+         InlineKeyboardButton("1 Hour", callback_data="bc_delete_3600")],
+        [InlineKeyboardButton("3 Hours", callback_data="bc_delete_10800"),
+         InlineKeyboardButton("6 Hours", callback_data="bc_delete_21600")],
+        [InlineKeyboardButton("12 Hours", callback_data="bc_delete_43200"),
+         InlineKeyboardButton("24 Hours", callback_data="bc_delete_86400")],
+        [InlineKeyboardButton("✍️ Custom Time", callback_data="bc_delete_custom"),
+         InlineKeyboardButton("♾️ Never Delete", callback_data="bc_delete_0")],
+        [InlineKeyboardButton("❌ Cancel", callback_data="bc_cancel")],
+    ]
+    return InlineKeyboardMarkup(rows)
+
+
+def broadcast_confirm_keyboard():
+    return InlineKeyboardMarkup([[InlineKeyboardButton("✅ Start Broadcast", callback_data="bc_confirm"),
+                                  InlineKeyboardButton("❌ Cancel", callback_data="bc_cancel")]])
+
+
+def format_delete_duration(seconds):
+    if not seconds:
+        return "Never Delete"
+    if seconds % 86400 == 0:
+        return f"{seconds // 86400} day(s)"
+    if seconds % 3600 == 0:
+        return f"{seconds // 3600} hour(s)"
+    if seconds % 60 == 0:
+        return f"{seconds // 60} minute(s)"
+    return f"{seconds} seconds"
+
+
+async def broadcast_custom_time(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    pending = context.application.bot_data.get("broadcast_preview")
+    if not pending or pending.get("owner") != update.effective_user.id:
+        return ConversationHandler.END
+    raw = (update.message.text or "").strip().lower()
+    match = re.fullmatch(r"(\d+)\s*(s|sec|secs|second|seconds|m|min|mins|minute|minutes|h|hr|hrs|hour|hours|d|day|days)?", raw)
+    if not match:
+        await update.message.reply_text("⚠️ Invalid time. Examples: 45 minutes, 2 hours, 1 day, or 90 seconds.")
+        return WAITING_FOR_BROADCAST_DELETE_CUSTOM
+    amount = int(match.group(1))
+    unit = match.group(2) or "m"
+    multiplier = 1 if unit in ("s", "sec", "secs", "second", "seconds") else (
+        60 if unit in ("m", "min", "mins", "minute", "minutes") else (
+            3600 if unit in ("h", "hr", "hrs", "hour", "hours") else 86400
+        )
+    )
+    seconds = amount * multiplier
+    if seconds < 60 or seconds > 30 * 86400:
+        await update.message.reply_text("⚠️ Choose a duration from 1 minute to 30 days.")
+        return WAITING_FOR_BROADCAST_DELETE_CUSTOM
+    pending["delete_after"] = seconds
+    await update.message.reply_text(
+        f"📢 <b>Broadcast Confirmation</b>\n\n⏱ Auto Delete: {format_delete_duration(seconds)}\n\nStart broadcast?",
+        reply_markup=broadcast_confirm_keyboard(), parse_mode=ParseMode.HTML
+    )
+    return WAITING_FOR_BROADCAST_DELETE_CUSTOM
+
+
+async def schedule_broadcast_delete(application, record):
+    """Schedule one persisted broadcast-message deletion."""
+    if not application.job_queue:
+        logger.error("JobQueue is unavailable; cannot schedule broadcast auto-delete")
+        return
+    delay = max(0, float(record.get("delete_at", time.time())) - time.time())
+    application.job_queue.run_once(
+        delete_broadcast_message,
+        when=delay,
+        data={"chat_id": record["chat_id"], "message_id": record["message_id"]},
+        name=f"broadcast-delete-{record['chat_id']}-{record['message_id']}"
+    )
+
+
+async def delete_broadcast_message(context: ContextTypes.DEFAULT_TYPE):
+    data = context.job.data or {}
+    chat_id = data.get("chat_id")
+    message_id = data.get("message_id")
+    if chat_id is None or message_id is None:
+        return
+    try:
+        await context.bot.delete_message(chat_id=chat_id, message_id=message_id)
+        await broadcast_messages_col.update_one(
+            {"chat_id": chat_id, "message_id": message_id},
+            {"$set": {"status": "deleted", "deleted_at": time.time()}}
+        )
+    except BadRequest as exc:
+        # Already deleted / too old / no longer accessible: don't loop forever.
+        await broadcast_messages_col.update_one(
+            {"chat_id": chat_id, "message_id": message_id},
+            {"$set": {"status": "delete_failed", "last_error": str(exc), "failed_at": time.time()}}
+        )
+        logger.warning("Could not auto-delete broadcast message %s in %s: %s", message_id, chat_id, exc)
+    except Exception as exc:
+        logger.warning("Temporary auto-delete error for %s in %s: %s", message_id, chat_id, exc)
+        # Keep it pending and retry after five minutes.
+        await broadcast_messages_col.update_one(
+            {"chat_id": chat_id, "message_id": message_id},
+            {"$set": {"last_error": str(exc)}}
+        )
+        if context.job_queue:
+            context.job_queue.run_once(
+                delete_broadcast_message, when=300,
+                data={"chat_id": chat_id, "message_id": message_id},
+                name=f"broadcast-delete-retry-{chat_id}-{message_id}"
+            )
+
+
+async def restore_pending_broadcast_deletions(application):
+    """Restore pending auto-deletions after a Render/process restart."""
+    if not application.job_queue:
+        logger.warning("JobQueue unavailable; pending broadcast deletions were not restored")
+        return
+    now = time.time()
+    async for record in broadcast_messages_col.find({"status": "pending"}):
+        if record.get("delete_at", now) <= now:
+            await schedule_broadcast_delete(application, record)
+        else:
+            await schedule_broadcast_delete(application, record)
+
+
 async def broadcast_control(update, context):
     query = update.callback_query
     await query.answer()
@@ -1913,12 +2372,36 @@ async def broadcast_control(update, context):
         return
     action = query.data
     state = context.application.bot_data.get("broadcast_state")
+
     if action == "bc_cancel":
         pending = context.application.bot_data.get("broadcast_preview")
         if pending and pending.get("owner") == query.from_user.id:
             context.application.bot_data.pop("broadcast_preview", None)
+            context.user_data.pop("awaiting_broadcast_custom_time", None)
             await query.message.edit_text("❌ Broadcast cancelled before sending.")
-        return
+        return ConversationHandler.END
+
+    if action.startswith("bc_delete_"):
+        pending = context.application.bot_data.get("broadcast_preview")
+        if not pending or pending.get("owner") != query.from_user.id:
+            await query.message.reply_text("⚠️ Preview expired. Send broadcast again.")
+            return
+        option = action.removeprefix("bc_delete_")
+        if option == "custom":
+            context.user_data["awaiting_broadcast_custom_time"] = True
+            await query.message.edit_text(
+                "✍️ Enter auto-delete time. Examples: <code>45 minutes</code>, <code>2 hours</code>, <code>1 day</code>.\n\nMinimum: 1 minute | Maximum: 30 days.",
+                parse_mode=ParseMode.HTML
+            )
+            return WAITING_FOR_BROADCAST_DELETE_CUSTOM
+        pending["delete_after"] = int(option)
+        await query.message.edit_text(
+            f"📢 <b>Broadcast Confirmation</b>\n\n⏱ Auto Delete: {format_delete_duration(int(option))}\n\n"
+            "Start broadcast? Active users will receive it first, then remaining users.",
+            reply_markup=broadcast_confirm_keyboard(), parse_mode=ParseMode.HTML
+        )
+        return WAITING_FOR_BROADCAST_DELETE_CUSTOM
+
     if action == "bc_confirm":
         pending = context.application.bot_data.get("broadcast_preview")
         if not pending or pending.get("owner") != query.from_user.id:
@@ -1928,16 +2411,27 @@ async def broadcast_control(update, context):
             await query.message.reply_text("⚠️ Another broadcast is already active.")
             return
         context.application.bot_data.pop("broadcast_preview", None)
-        state = {"status": "running", "success": 0, "fail": 0, "blocked": 0,
-                 "processed": 0, "total": 0, "started_at": time.monotonic(),
-                 "active_total": 0, "inactive_total": 0}
+        context.user_data.pop("awaiting_broadcast_custom_time", None)
+        state = {"status": "running", "success": 0, "fail": 0, "blocked": 0, "processed": 0, "total": 0}
         context.application.bot_data["broadcast_state"] = state
         context.application.bot_data["broadcast_running"] = True
         await query.message.edit_text("🚀 Broadcast starting...", reply_markup=broadcast_controls("running"))
-        context.application.create_task(_broadcast_worker(context.application, query.message.chat_id,
-            query.message.message_id, pending["photo"], pending["video"], pending["caption"], pending["text"], state),
-            name="broadcast_worker")
+        context.application.create_task(
+            _broadcast_worker(
+                context.application, query.message.chat_id, query.message.message_id,
+                pending["photo"], pending["video"], pending["caption"], pending["text"],
+                int(pending.get("delete_after", 0)), state
+            ), name="broadcast_worker"
+        )
+        return ConversationHandler.END
+
+    if action == "bc_refresh":
+        if state:
+            await update_broadcast_progress(context.bot, query.message.chat_id, query.message.message_id, state)
+        else:
+            await query.message.reply_text("No broadcast status is available.")
         return
+
     if not state or state.get("status") not in ("running", "paused"):
         await query.message.reply_text("No active broadcast.")
         return
@@ -1947,7 +2441,6 @@ async def broadcast_control(update, context):
         state["status"] = "running"
     elif action == "bc_stop":
         state["status"] = "stopped"
-    # Refresh only redraws current stats; it does not change the worker state.
     await update_broadcast_progress(context.bot, query.message.chat_id, query.message.message_id, state)
 
 
@@ -1955,28 +2448,26 @@ async def update_broadcast_progress(bot, chat_id, msg_id, state):
     total = state.get("total", 0)
     done = state.get("processed", 0)
     status = state["status"]
-    elapsed = max(time.monotonic() - state.get("started_at", time.monotonic()), 0.0)
-    speed = (state.get("success", 0) / elapsed * 60) if elapsed else 0.0
+    started = state.get("started_at", time.monotonic())
+    elapsed = max(time.monotonic() - started, 0.1)
+    speed = done / elapsed * 60.0
     remaining = max(total - done, 0)
-    avg_per_sec = done / elapsed if elapsed and done else 0.0
-    eta = (remaining / avg_per_sec) if avg_per_sec else 0.0
+    eta_seconds = int(remaining / (done / elapsed)) if done and remaining else 0
+    elapsed_label = f"{int(elapsed)//60}m {int(elapsed)%60}s"
+    eta_label = f"{eta_seconds//60}m {eta_seconds%60}s" if remaining and done else ("Calculating…" if remaining else "0s")
     title = {"running": "🚀 Broadcast Running", "paused": "⏸ Broadcast Paused",
              "stopped": "⏹ Broadcast Stopped", "completed": "✅ Broadcast Completed"}.get(status, status)
-    txt = (f"<b>{title}</b>\n\n📊 Total users: {total}\n"
-           f"🟢 Active: {state.get('active_total', 0)} | ⚪ Other: {state.get('inactive_total', 0)}\n"
-           f"✅ Sent: {state['success']}\n❌ Failed: {state['fail']}\n"
-           f"🚫 Blocked: {state.get('blocked', 0)}\n⏳ Remaining: {remaining}\n"
-           f"📈 Progress: {done*100//total if total else 0}%\n"
-           f"⏱ Elapsed: {int(elapsed//60)}m {int(elapsed%60)}s\n"
-           f"⚡ Speed: {speed:.1f} successful/min\n"
-           f"🕒 Estimated time left: {int(eta//60)}m {int(eta%60)}s")
-    if status == "completed" or status == "stopped":
-        rate = (state.get("success", 0) * 100 / done) if done else 0.0
-        txt += (f"\n\n<b>📋 Final Summary</b>\n"
-                f"✅ Success rate: {rate:.1f}%\n"
-                f"❌ Failure rate: {100-rate:.1f}%\n"
-                f"📦 Processed: {done}/{total}\n"
-                f"🚀 Average speed: {speed:.1f} successful/min")
+    active_count = state.get("active_total", 0)
+    inactive_count = max(total - active_count, 0)
+    txt = (f"<b>{title}</b>\n\n📊 Total: {total}\n🟢 Active: {active_count}\n⚪ Inactive/Other: {inactive_count}\n"
+           f"✅ Sent: {state.get('success', 0)}\n❌ Failed: {state.get('fail', 0)}\n🚫 Blocked: {state.get('blocked', 0)}\n"
+           f"⏳ Remaining: {remaining}\n📈 Progress: {done*100//total if total else 0}%\n"
+           f"⚡ Speed: {speed:.1f} users/min\n⏱ Elapsed: {elapsed_label}\n🕒 ETA: {eta_label}")
+    next_cycle_at = state.get("next_cycle_at")
+    if status == "running" and next_cycle_at:
+        wait_left = max(0, int(next_cycle_at - time.monotonic()))
+        if wait_left:
+            txt += f"\n☕ Next batch in: {wait_left}s"
     try:
         await bot.edit_message_text(chat_id=chat_id, message_id=msg_id, text=txt,
                                     parse_mode=ParseMode.HTML, reply_markup=broadcast_controls(status))
@@ -1986,14 +2477,15 @@ async def update_broadcast_progress(bot, chat_id, msg_id, state):
     except Exception as e:
         logger.warning("Broadcast status update: %s", e)
 
-
-async def _broadcast_worker(application, admin_chat_id, status_message_id, photo_file, video_file, caption_text, body_text, state):
-    """Send up to 100 users in a one-minute window, then rest one minute; honor Telegram limits."""
+async def _broadcast_worker(application, admin_chat_id, status_message_id, photo_file, video_file,
+                            caption_text, body_text, delete_after, state):
+    """Send to active users first, then others; max 100 per cycle with a 60s break."""
     bot = application.bot
     try:
         active_users = await users_col.find({"status": "active"}, {"user_id": 1}).to_list(length=None)
         remaining_users = await users_col.find({"status": {"$ne": "active"}}, {"user_id": 1}).to_list(length=None)
-        seen_ids, users = set(), []
+        seen_ids = set()
+        users = []
         for entry in active_users + remaining_users:
             uid = entry.get("user_id")
             if isinstance(uid, int) and uid not in seen_ids:
@@ -2001,88 +2493,97 @@ async def _broadcast_worker(application, admin_chat_id, status_message_id, photo
                 users.append(entry)
         state["total"] = len(users)
         state["active_total"] = len({u.get("user_id") for u in active_users if isinstance(u.get("user_id"), int)})
-        state["inactive_total"] = max(state["total"] - state["active_total"], 0)
-        await update_broadcast_progress(bot, admin_chat_id, status_message_id, state)
+        state["started_at"] = time.monotonic()
+        last_update = time.monotonic()
 
         async def send_msg(uid):
             if not isinstance(uid, int):
-                return "failed"
-            for attempt in range(3):
+                return None
+            for attempt in range(5):
                 try:
                     if video_file:
-                        await bot.send_video(chat_id=uid, video=video_file, caption=caption_text)
+                        sent = await bot.send_video(chat_id=uid, video=video_file, caption=caption_text)
                     elif photo_file:
-                        await bot.send_photo(chat_id=uid, photo=photo_file, caption=caption_text)
+                        sent = await bot.send_photo(chat_id=uid, photo=photo_file, caption=caption_text)
                     else:
-                        await bot.send_message(chat_id=uid, text=body_text)
-                    return "sent"
+                        sent = await bot.send_message(chat_id=uid, text=body_text)
+                    if delete_after > 0:
+                        record = {
+                            "chat_id": uid, "message_id": sent.message_id,
+                            "delete_at": time.time() + delete_after,
+                            "status": "pending", "created_at": time.time()
+                        }
+                        await broadcast_messages_col.update_one(
+                            {"chat_id": uid, "message_id": sent.message_id},
+                            {"$setOnInsert": record}, upsert=True
+                        )
+                        await schedule_broadcast_delete(application, record)
+                    return sent
                 except RetryAfter as exc:
-                    # Respect Telegram's server-provided wait; never attempt to bypass it.
-                    await asyncio.sleep(float(exc.retry_after) + 1)
-                except (TimedOut, NetworkError):
-                    if attempt < 2:
-                        await asyncio.sleep(attempt + 1)
-                except Forbidden:
+                    retry_seconds = exc.retry_after.total_seconds() if hasattr(exc.retry_after, "total_seconds") else float(exc.retry_after)
+                    await asyncio.sleep(max(1, retry_seconds))
+                except (TimedOut, NetworkError) as exc:
+                    if attempt < 4:
+                        await asyncio.sleep(min(attempt + 1, 5))
+                    else:
+                        logger.warning("Broadcast network failure for %s: %s", uid, exc)
+                        return None
+                except Forbidden as exc:
+                    logger.info("Broadcast recipient unavailable/blocked bot %s: %s", uid, exc)
                     return "blocked"
                 except Exception as exc:
                     logger.warning("Broadcast failed for %s: %s", uid, exc)
-                    return "failed"
-            return "failed"
+                    return None
+            return None
 
-        index = 0
-        last_status_update = time.monotonic()
-        while index < len(users):
-            if state["status"] == "stopped":
-                break
+        for cycle_start in range(0, len(users), 100):
             while state["status"] == "paused":
                 await asyncio.sleep(0.5)
-                if state["status"] == "stopped":
-                    break
             if state["status"] == "stopped":
                 break
-
-            window_start = time.monotonic()
-            window_sent = 0
-            # A paced send (~0.55 sec/user) aims for 100 in about 55 seconds.
-            while index < len(users) and window_sent < 100 and time.monotonic() - window_start < 60:
+            cycle = users[cycle_start:cycle_start + 100]
+            state["cycle"] = cycle_start // 100 + 1
+            state["next_cycle_at"] = None
+            for index, entry in enumerate(cycle):
                 while state["status"] == "paused":
                     await asyncio.sleep(0.5)
-                    if state["status"] == "stopped":
-                        break
                 if state["status"] == "stopped":
                     break
-                result = await send_msg(users[index].get("user_id"))
-                state["success"] += (result == "sent")
-                state["blocked"] += (result == "blocked")
-                state["fail"] += (result == "failed")
+                result = await send_msg(entry.get("user_id"))
+                if result == "blocked":
+                    state["blocked"] = state.get("blocked", 0) + 1
+                elif result is not None:
+                    state["success"] += 1
+                else:
+                    state["fail"] += 1
                 state["processed"] += 1
-                index += 1
-                window_sent += 1
-                if time.monotonic() - last_status_update >= 5 or index >= len(users):
+                if time.monotonic() - last_update >= 2 or state["processed"] == state["total"]:
                     await update_broadcast_progress(bot, admin_chat_id, status_message_id, state)
-                    last_status_update = time.monotonic()
-                if index < len(users) and window_sent < 100:
-                    await asyncio.sleep(0.55)
-            await update_broadcast_progress(bot, admin_chat_id, status_message_id, state)
-            last_status_update = time.monotonic()
-
-            if state["status"] == "stopped" or index >= len(users):
+                    last_update = time.monotonic()
+                if index < len(cycle) - 1:
+                    await asyncio.sleep(0.05)
+            if state["status"] == "stopped" or cycle_start + 100 >= len(users):
                 break
-            # One-minute break between windows. Pause/stop controls remain responsive.
-            break_until = time.monotonic() + 60
-            while time.monotonic() < break_until:
+
+            # One-minute rest after each group of up to 100 users; pause/stop remain responsive.
+            state["next_cycle_at"] = time.monotonic() + 60
+            while time.monotonic() < state["next_cycle_at"]:
+                while state["status"] == "paused":
+                    await asyncio.sleep(0.5)
+                    state["next_cycle_at"] += 0.5
                 if state["status"] == "stopped":
                     break
-                if state["status"] == "paused":
-                    await asyncio.sleep(0.5)
-                    continue
-                await asyncio.sleep(min(5.0, break_until - time.monotonic()))
-                if time.monotonic() - last_status_update >= 5:
+                await asyncio.sleep(1)
+                if time.monotonic() - last_update >= 5:
                     await update_broadcast_progress(bot, admin_chat_id, status_message_id, state)
-                    last_status_update = time.monotonic()
+                    last_update = time.monotonic()
+            state["next_cycle_at"] = None
+            if state["status"] == "stopped":
+                break
 
         if state["status"] != "stopped":
             state["status"] = "completed"
+        state["next_cycle_at"] = None
         await update_broadcast_progress(bot, admin_chat_id, status_message_id, state)
     except Exception:
         logger.exception("Broadcast worker interrupted")
@@ -2090,7 +2591,6 @@ async def _broadcast_worker(application, admin_chat_id, status_message_id, photo
         await update_broadcast_progress(bot, admin_chat_id, status_message_id, state)
     finally:
         application.bot_data["broadcast_running"] = False
-
 
 async def execute_broadcast(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     if not await is_admin(update.message.from_user.id):
@@ -2103,18 +2603,24 @@ async def execute_broadcast(update: Update, context: ContextTypes.DEFAULT_TYPE) 
     video = update.message.video.file_id if update.message.video else None
     caption = update.message.caption or ""
     body = update.message.text or ""
+    if not (photo or video or body.strip()):
+        await update.message.reply_text("⚠️ Please send a text message, photo with caption, or video with caption.")
+        return WAITING_FOR_BROADCAST
     context.application.bot_data["broadcast_preview"] = {
-        "owner": update.effective_user.id, "photo": photo, "video": video, "caption": caption, "text": body}
-    kb = InlineKeyboardMarkup([[InlineKeyboardButton("✅ Start Broadcast", callback_data="bc_confirm"),
-                                InlineKeyboardButton("❌ Cancel", callback_data="bc_cancel")]])
+        "owner": update.effective_user.id, "photo": photo, "video": video,
+        "caption": caption, "text": body, "delete_after": 0
+    }
     if video:
         await update.message.reply_video(video=video, caption=f"📢 Preview\n\n{caption}"[:1024])
     elif photo:
         await update.message.reply_photo(photo=photo, caption=f"📢 Preview\n\n{caption}"[:1024])
     else:
         await update.message.reply_text(f"📢 Preview:\n\n{body}"[:4096])
-    await update.message.reply_text("Start broadcast? Active users will receive it first, then remaining users.", reply_markup=kb)
-    return ConversationHandler.END
+    await update.message.reply_text(
+        "⏱ <b>How long should this broadcast post stay visible?</b>\n\nChoose auto-delete duration:",
+        reply_markup=broadcast_delete_keyboard(), parse_mode=ParseMode.HTML
+    )
+    return WAITING_FOR_BROADCAST_DELETE_CUSTOM
 
 
 async def stats_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -2153,8 +2659,9 @@ def main():
         await initialize_settings()
         if application.job_queue:
             application.job_queue.run_repeating(check_expiring_subscriptions, interval=60, first=10)
-            # Invite-link monitoring is paused until a numeric private-channel ID is configured.
-            # Telegram cannot validate arbitrary existing t.me/+ invite URLs via Bot API.
+            application.job_queue.run_repeating(check_invite_link_validity, interval=300, first=30)
+            application.job_queue.run_repeating(expire_payment_qrs, interval=60, first=15)
+            await restore_pending_broadcast_deletions(application)
         logger.info("Bot is up and running...")
 
     app.post_init = post_init
@@ -2180,6 +2687,10 @@ def main():
             WAITING_FOR_SCREENSHOT: [MessageHandler(filters.PHOTO, receive_screenshot)],
             WAITING_FOR_BROADCAST: [
                 MessageHandler((filters.PHOTO | filters.VIDEO | filters.TEXT) & ~filters.COMMAND, execute_broadcast)
+            ],
+            WAITING_FOR_BROADCAST_DELETE_CUSTOM: [
+                CallbackQueryHandler(broadcast_control, pattern="^bc_(confirm|cancel|refresh|delete_.*)$"),
+                MessageHandler(filters.TEXT & ~filters.COMMAND, broadcast_custom_time)
             ],
             SETTING_UPI: [MessageHandler(filters.TEXT & ~filters.COMMAND, admin_set_upi_receive)],
             SETTING_PRICE: [MessageHandler(filters.TEXT & ~filters.COMMAND, admin_set_price_receive)],
@@ -2213,7 +2724,7 @@ def main():
     app.add_handler(CommandHandler("sethowto", set_howto_command))
     app.add_handler(conv_handler)
     app.add_handler(CallbackQueryHandler(show_copy_link, pattern="^(copyprod_|copymega_).+"))
-    app.add_handler(CallbackQueryHandler(broadcast_control, pattern="^bc_(confirm|cancel|pause|resume|refresh|stop)$"))
+    app.add_handler(CallbackQueryHandler(broadcast_control, pattern="^bc_(confirm|cancel|pause|resume|refresh|stop|delete_.*)$"))
     app.add_handler(CallbackQueryHandler(admin_action, pattern="^(approve|reject|megaapprove|megareject)_"))
 
     app.run_polling()
