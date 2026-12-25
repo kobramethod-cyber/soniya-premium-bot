@@ -2235,7 +2235,7 @@ def broadcast_controls(status):
         return InlineKeyboardMarkup([[InlineKeyboardButton("▶️ Resume", callback_data="bc_resume"),
                                       InlineKeyboardButton("🔄 Refresh", callback_data="bc_refresh"),
                                       InlineKeyboardButton("⏹ Stop", callback_data="bc_stop")]])
-    if status == "running":
+    if status in ("running", "retry_wait"):
         return InlineKeyboardMarkup([[InlineKeyboardButton("⏸ Pause", callback_data="bc_pause"),
                                       InlineKeyboardButton("🔄 Refresh", callback_data="bc_refresh"),
                                       InlineKeyboardButton("⏹ Stop", callback_data="bc_stop")]])
@@ -2407,7 +2407,7 @@ async def broadcast_control(update, context):
         if not pending or pending.get("owner") != query.from_user.id:
             await query.message.reply_text("⚠️ Preview expired. Send broadcast again.")
             return
-        if state and state.get("status") in ("running", "paused"):
+        if state and state.get("status") in ("running", "paused", "retry_wait"):
             await query.message.reply_text("⚠️ Another broadcast is already active.")
             return
         context.application.bot_data.pop("broadcast_preview", None)
@@ -2432,7 +2432,7 @@ async def broadcast_control(update, context):
             await query.message.reply_text("No broadcast status is available.")
         return
 
-    if not state or state.get("status") not in ("running", "paused"):
+    if not state or state.get("status") not in ("running", "paused", "retry_wait"):
         await query.message.reply_text("No active broadcast.")
         return
     if action == "bc_pause":
@@ -2456,7 +2456,8 @@ async def update_broadcast_progress(bot, chat_id, msg_id, state):
     elapsed_label = f"{int(elapsed)//60}m {int(elapsed)%60}s"
     eta_label = f"{eta_seconds//60}m {eta_seconds%60}s" if remaining and done else ("Calculating…" if remaining else "0s")
     title = {"running": "🚀 Broadcast Running", "paused": "⏸ Broadcast Paused",
-             "stopped": "⏹ Broadcast Stopped", "completed": "✅ Broadcast Completed"}.get(status, status)
+             "retry_wait": "🕐 Waiting 1 Hour Before Retry", "stopped": "⏹ Broadcast Stopped",
+             "completed": "✅ Broadcast Completed"}.get(status, status)
     active_count = state.get("active_total", 0)
     inactive_count = max(total - active_count, 0)
     txt = (f"<b>{title}</b>\n\n📊 Total: {total}\n🟢 Active: {active_count}\n⚪ Inactive/Other: {inactive_count}\n"
@@ -2464,10 +2465,15 @@ async def update_broadcast_progress(bot, chat_id, msg_id, state):
            f"⏳ Remaining: {remaining}\n📈 Progress: {done*100//total if total else 0}%\n"
            f"⚡ Speed: {speed:.1f} users/min\n⏱ Elapsed: {elapsed_label}\n🕒 ETA: {eta_label}")
     next_cycle_at = state.get("next_cycle_at")
-    if status == "running" and next_cycle_at:
+    if status in ("running", "retry_wait") and next_cycle_at:
         wait_left = max(0, int(next_cycle_at - time.monotonic()))
         if wait_left:
-            txt += f"\n☕ Next batch in: {wait_left}s"
+            if status == "retry_wait":
+                txt += f"\n🔁 Failed users retry in: {wait_left // 60}m {wait_left % 60}s"
+            else:
+                txt += f"\n☕ Next batch in: {wait_left}s"
+    if state.get("retry_pending"):
+        txt += f"\n🔁 Retry pending: {state.get('retry_pending')}\n✅ Retry sent: {state.get('retry_sent', 0)}\n🗑️ Removed after retry: {state.get('removed_after_retry', 0)}"
     try:
         await bot.edit_message_text(chat_id=chat_id, message_id=msg_id, text=txt,
                                     parse_mode=ParseMode.HTML, reply_markup=broadcast_controls(status))
@@ -2479,7 +2485,7 @@ async def update_broadcast_progress(bot, chat_id, msg_id, state):
 
 async def _broadcast_worker(application, admin_chat_id, status_message_id, photo_file, video_file,
                             caption_text, body_text, delete_after, state):
-    """Send to active users first, then others; max 100 per cycle with a 60s break."""
+    """Send in batches of 100 with 60s breaks; retry failures once after 1 hour."""
     bot = application.bot
     try:
         active_users = await users_col.find({"status": "active"}, {"user_id": 1}).to_list(length=None)
@@ -2491,9 +2497,13 @@ async def _broadcast_worker(application, admin_chat_id, status_message_id, photo
             if isinstance(uid, int) and uid not in seen_ids:
                 seen_ids.add(uid)
                 users.append(entry)
+
         state["total"] = len(users)
         state["active_total"] = len({u.get("user_id") for u in active_users if isinstance(u.get("user_id"), int)})
         state["started_at"] = time.monotonic()
+        state["retry_pending"] = 0
+        state["retry_sent"] = 0
+        state["removed_after_retry"] = 0
         last_update = time.monotonic()
 
         async def send_msg(uid):
@@ -2536,52 +2546,88 @@ async def _broadcast_worker(application, admin_chat_id, status_message_id, photo
                     return None
             return None
 
+        async def wait_with_controls(seconds):
+            deadline = time.monotonic() + seconds
+            while time.monotonic() < deadline:
+                while state.get("status") == "paused":
+                    await asyncio.sleep(0.5)
+                    deadline += 0.5
+                if state.get("status") == "stopped":
+                    return False
+                await asyncio.sleep(min(1, max(0, deadline - time.monotonic())))
+                if time.monotonic() - last_update >= 5:
+                    await update_broadcast_progress(bot, admin_chat_id, status_message_id, state)
+            return state.get("status") != "stopped"
+
+        failed_users = []
         for cycle_start in range(0, len(users), 100):
-            while state["status"] == "paused":
+            while state.get("status") == "paused":
                 await asyncio.sleep(0.5)
-            if state["status"] == "stopped":
+            if state.get("status") == "stopped":
                 break
             cycle = users[cycle_start:cycle_start + 100]
             state["cycle"] = cycle_start // 100 + 1
             state["next_cycle_at"] = None
             for index, entry in enumerate(cycle):
-                while state["status"] == "paused":
+                while state.get("status") == "paused":
                     await asyncio.sleep(0.5)
-                if state["status"] == "stopped":
+                if state.get("status") == "stopped":
                     break
-                result = await send_msg(entry.get("user_id"))
+                uid = entry.get("user_id")
+                result = await send_msg(uid)
                 if result == "blocked":
                     state["blocked"] = state.get("blocked", 0) + 1
+                    failed_users.append(entry)
                 elif result is not None:
                     state["success"] += 1
                 else:
                     state["fail"] += 1
+                    failed_users.append(entry)
                 state["processed"] += 1
                 if time.monotonic() - last_update >= 2 or state["processed"] == state["total"]:
                     await update_broadcast_progress(bot, admin_chat_id, status_message_id, state)
                     last_update = time.monotonic()
                 if index < len(cycle) - 1:
                     await asyncio.sleep(0.05)
-            if state["status"] == "stopped" or cycle_start + 100 >= len(users):
+            if state.get("status") == "stopped":
                 break
-
-            # One-minute rest after each group of up to 100 users; pause/stop remain responsive.
-            state["next_cycle_at"] = time.monotonic() + 60
-            while time.monotonic() < state["next_cycle_at"]:
-                while state["status"] == "paused":
-                    await asyncio.sleep(0.5)
-                    state["next_cycle_at"] += 0.5
-                if state["status"] == "stopped":
+            if cycle_start + 100 < len(users):
+                state["next_cycle_at"] = time.monotonic() + 60
+                if not await wait_with_controls(60):
                     break
-                await asyncio.sleep(1)
-                if time.monotonic() - last_update >= 5:
-                    await update_broadcast_progress(bot, admin_chat_id, status_message_id, state)
-                    last_update = time.monotonic()
-            state["next_cycle_at"] = None
-            if state["status"] == "stopped":
-                break
+                state["next_cycle_at"] = None
 
-        if state["status"] != "stopped":
+        # Retry only after the first complete broadcast has finished.
+        if state.get("status") != "stopped" and failed_users:
+            state["retry_pending"] = len(failed_users)
+            state["status"] = "retry_wait"
+            state["next_cycle_at"] = time.monotonic() + 3600
+            await update_broadcast_progress(bot, admin_chat_id, status_message_id, state)
+            if await wait_with_controls(3600):
+                state["status"] = "running"
+                state["next_cycle_at"] = None
+                for index, entry in enumerate(failed_users):
+                    while state.get("status") == "paused":
+                        await asyncio.sleep(0.5)
+                    if state.get("status") == "stopped":
+                        break
+                    uid = entry.get("user_id")
+                    result = await send_msg(uid)
+                    if result is not None and result != "blocked":
+                        state["retry_sent"] += 1
+                        # A previously failed delivery is now successful; keep this user.
+                    else:
+                        # Only remove after the one-hour retry also fails.
+                        await users_col.delete_one({"user_id": uid})
+                        state["removed_after_retry"] += 1
+                    state["retry_pending"] = max(0, state.get("retry_pending", 0) - 1)
+                    if index < len(failed_users) - 1:
+                        await asyncio.sleep(0.05)
+                    if time.monotonic() - last_update >= 2:
+                        await update_broadcast_progress(bot, admin_chat_id, status_message_id, state)
+                        last_update = time.monotonic()
+
+        if state.get("status") != "stopped":
             state["status"] = "completed"
         state["next_cycle_at"] = None
         await update_broadcast_progress(bot, admin_chat_id, status_message_id, state)
