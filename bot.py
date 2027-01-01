@@ -507,7 +507,7 @@ async def send_direct_payment(update, context, kind, item_id):
     order_doc = {
         "user_id": user.id, "username": user.username or "", "order_id": order_id,
         "amount": amount, "amount_text": amount_text, "reservation_id": reservation_id,
-        "gmail_uid_baseline": gmail_baseline, "upi_id": upi, "status": "qr_sent",
+        "gmail_uid_baseline": gmail_baseline, "status": "qr_sent",
         "created_at": datetime.utcnow(), "expires_at": datetime.utcnow() + timedelta(hours=1),
         "qr_message_id": qr_message.message_id,
     }
@@ -885,7 +885,7 @@ async def button_router(update: Update, context: ContextTypes.DEFAULT_TYPE) -> i
             "user_id": user.id, "username": user.username or "", "plan_id": plan_id,
             "order_id": order_id, "plan_name": p_name, "amount": amount,
             "amount_text": amount_text, "reservation_id": reservation_id,
-            "gmail_uid_baseline": gmail_baseline, "upi_id": current_upi, "status": "qr_sent",
+            "gmail_uid_baseline": gmail_baseline, "status": "qr_sent",
             "created_at": datetime.utcnow(), "expires_at": datetime.utcnow() + timedelta(hours=1),
             "qr_message_id": qr_message.message_id,
         })
@@ -1118,7 +1118,7 @@ async def button_router(update: Update, context: ContextTypes.DEFAULT_TYPE) -> i
             "user_id": user.id, "username": user.username or "", "product_id": prod_id,
             "order_id": order_id, "product_name": prod_name, "amount": amount,
             "amount_text": amount_text, "reservation_id": reservation_id,
-            "gmail_uid_baseline": gmail_baseline, "upi_id": current_upi, "status": "qr_sent",
+            "gmail_uid_baseline": gmail_baseline, "status": "qr_sent",
             "created_at": datetime.utcnow(), "expires_at": datetime.utcnow() + timedelta(hours=1),
             "qr_message_id": qr_message.message_id, "qr_caption": payment_text,
         })
@@ -1684,9 +1684,7 @@ async def receive_screenshot(update: Update, context: ContextTypes.DEFAULT_TYPE)
             except Exception as e:
                 logger.error(f"Failed to forward mega screenshot to admin {admin_id}: {e}")
 
-        verify_result = (await check_famapp_payment(purchase_doc, True, context)
-                         if str(purchase_doc.get("upi_id", "")).strip().lower() == "soniyanancy@fam"
-                         else "manual")
+        verify_result = await check_famapp_payment(purchase_doc, True, context)
         if verify_result == "approved":
             for sent_message in admin_screenshot_messages:
                 try:
@@ -1798,9 +1796,7 @@ async def receive_screenshot(update: Update, context: ContextTypes.DEFAULT_TYPE)
         except Exception as e:
             logger.error(f"Failed to forward screenshot to admin {admin_id}: {e}")
 
-    verify_result = (await check_famapp_payment(purchase_doc, False, context)
-                     if str(purchase_doc.get("upi_id", "")).strip().lower() == "soniyanancy@fam"
-                     else "manual")
+    verify_result = await check_famapp_payment(purchase_doc, False, context)
     if verify_result == "approved":
         for sent_message in admin_screenshot_messages:
             try:
@@ -2591,6 +2587,8 @@ async def _broadcast_worker(application, admin_chat_id, status_message_id, photo
                 if time.monotonic() - last_update >= 2 or state["processed"] == state["total"]:
                     await update_broadcast_progress(bot, admin_chat_id, status_message_id, state)
                     last_update = time.monotonic()
+                if index < len(cycle) - 1:
+                    await asyncio.sleep(0.05)
             if state.get("status") == "stopped":
                 break
             if cycle_start + 100 < len(users):
@@ -2623,6 +2621,8 @@ async def _broadcast_worker(application, admin_chat_id, status_message_id, photo
                         await users_col.delete_one({"user_id": uid})
                         state["removed_after_retry"] += 1
                     state["retry_pending"] = max(0, state.get("retry_pending", 0) - 1)
+                    if index < len(failed_users) - 1:
+                        await asyncio.sleep(0.05)
                     if time.monotonic() - last_update >= 2:
                         await update_broadcast_progress(bot, admin_chat_id, status_message_id, state)
                         last_update = time.monotonic()
